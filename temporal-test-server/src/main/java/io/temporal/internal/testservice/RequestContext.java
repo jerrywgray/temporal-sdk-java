@@ -140,6 +140,7 @@ final class RequestContext {
     this.nexusTasks.addAll(ctx.getNexusTasks());
     this.timers.addAll(ctx.getTimers());
     this.events.addAll(ctx.getEvents());
+    this.timerLocks.addAll(ctx.getTimerLocks());
   }
 
   void lockTimer(String caller) {

@@ -465,6 +465,28 @@ final class SelfAdvancingTimerImpl implements SelfAdvancingTimer {
   }
 
   @Override
+  public String describeLocks() {
+    lock.lock();
+    try {
+      java.util.Map<String, Integer> netByCaller = new java.util.LinkedHashMap<>();
+      for (LockEvent event : lockEvents) {
+        int delta = event.lockType == LockEventType.LOCK ? 1 : -1;
+        netByCaller.merge(event.caller, delta, Integer::sum);
+      }
+      StringBuilder result = new StringBuilder();
+      result.append("lockCount=").append(lockCount).append(" nets=");
+      for (java.util.Map.Entry<String, Integer> entry : netByCaller.entrySet()) {
+        if (entry.getValue() != 0) {
+          result.append(' ').append(entry.getKey()).append('=').append(entry.getValue());
+        }
+      }
+      return result.toString();
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  @Override
   public void shutdown() {
     executor.shutdown();
     timerPump.interrupt();

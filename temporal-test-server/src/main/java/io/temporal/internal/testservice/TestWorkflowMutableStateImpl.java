@@ -103,6 +103,48 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
   private long nextEventId = 1;
   private final Map<Long, StateMachine<ActivityTaskData>> activities = new HashMap<>();
   private final Map<String, Long> activityById = new HashMap<>();
+
+  /**
+   * Tracks {@code processScheduleActivityTask} locks that have already been released.
+   *
+   * <p>Completion, cancel, fail, and multiple activity timeout callbacks can all race against a
+   * closed workflow. Without once-only accounting, compensating unlocks drive {@code lockCount} to
+   * zero too early and the self-advancing timer jumps to far-future timers (workflow run timeout
+   * defaults to ~10 years).
+   */
+  private final Set<Long> releasedScheduleActivityTimeSkippingLocks = ConcurrentHashMap.newKeySet();
+
+  /**
+   * {@code addActivityRetryTimer} takes a fresh {@code activityRetryTimer} lock after {@code
+   * failActivityTask} / {@code timeoutActivity} have already released the original schedule lock.
+   * Completing that retried attempt on a closed workflow cannot use the schedule once-set, so track
+   * the replacement lock separately.
+   */
+  private final Set<Long> heldActivityRetryTimeSkippingLocks = ConcurrentHashMap.newKeySet();
+
+  /**
+   * Tracks {@code processSignalExternalWorkflowExecution} locks that have already been released.
+   *
+   * <p>Complete/fail of the signal is a later update. If the caller is already terminal, that
+   * update never commits its unlock.
+   */
+  private final Set<String> releasedSignalExternalTimeSkippingLocks = ConcurrentHashMap.newKeySet();
+
+  /**
+   * Tracks {@code processStartChildWorkflow} locks that have already been released.
+   *
+   * <p>If the parent is already closed when {@code childWorkflowStarted} runs, the Started update
+   * fails with {@code NOT_FOUND} and the unlock inside that update never commits. Compensate at
+   * most once per initiatedEventId.
+   */
+  private final Set<Long> releasedStartChildTimeSkippingLocks = ConcurrentHashMap.newKeySet();
+
+  /**
+   * True while a {@code scheduleWorkflowTask} time-skipping lock is outstanding for this execution.
+   * Cleared on complete/fail/timeout unlock or terminal compensation.
+   */
+  private boolean workflowTaskTimeSkippingLocked;
+
   private final Map<Long, StateMachine<ChildWorkflowData>> childWorkflows = new HashMap<>();
   private final Map<Long, StateMachine<NexusOperationData>> nexusOperations = new HashMap<>();
   // Tracks cancelRequestedEventId by scheduledEventId, persists after operation removal.
@@ -323,6 +365,277 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
     }
   }
 
+  /**
+   * Releases a notify-parent time-skipping lock when the parent update cannot run because the
+   * parent is already closed (for example after {@code ParentClosePolicy.ABANDON}).
+   *
+   * <p>The matching unlock is normally committed by the parent update. That path is unreachable
+   * after the parent is terminal, so compensate here. Success and {@code NOT_FOUND} are mutually
+   * exclusive for a single notification. Guard against unbalanced unlock if compensation races.
+   */
+  private void unlockTimeSkippingIfParentAlreadyClosed(
+      StatusRuntimeException e, String lockCaller, String errorMessage) {
+    if (e.getStatus().getCode() == Status.Code.NOT_FOUND) {
+      try {
+        timerService.unlockTimeSkipping(lockCaller);
+      } catch (IllegalStateException unbalanced) {
+        log.warn(
+            "Ignoring unbalanced notify-parent time-skipping unlock for caller {}", lockCaller);
+      }
+      return;
+    }
+    log.error(errorMessage, e);
+  }
+
+  private void markScheduleActivityTimeSkippingLockReleased(long scheduledEventId) {
+    releasedScheduleActivityTimeSkippingLocks.add(scheduledEventId);
+  }
+
+  /**
+   * Releases {@code processScheduleActivityTask} locks for activities that are still {@code
+   * INITIATED} when the workflow becomes terminal.
+   *
+   * <p>ScheduleActivity + ContinueAsNew (or Complete) in the same workflow task leaves the activity
+   * task queued against a closed run. {@code startActivityTask} then fails with {@code NOT_FOUND}
+   * and skips the task, so the normal complete/fail unlock never runs. Activity timeouts also
+   * cannot fire while the schedule lock holds time skipping at 1× — a permanent deadlock. Started
+   * activities keep their lock until completion compensation.
+   */
+  private void releaseInitiatedActivityTimeSkippingLocks(RequestContext ctx) {
+    for (Map.Entry<Long, StateMachine<ActivityTaskData>> entry : activities.entrySet()) {
+      if (entry.getValue().getState() != State.INITIATED) {
+        continue;
+      }
+      long scheduledEventId = entry.getKey();
+      if (releasedScheduleActivityTimeSkippingLocks.add(scheduledEventId)) {
+        ctx.unlockTimer("processScheduleActivityTask");
+      }
+      // Retry lock is taken directly on the timer service, not via ctx.lockTimer.
+      releaseActivityRetryTimeSkippingLockOnce(scheduledEventId, "activityRetryTimer");
+    }
+  }
+
+  /**
+   * Releases {@code processSignalExternalWorkflowExecution} locks still {@code INITIATED} when the
+   * caller becomes terminal. Complete/fail of the signal is a later update that cannot commit an
+   * unlock after {@code NOT_FOUND}.
+   */
+  private void releaseInitiatedSignalExternalTimeSkippingLocks(RequestContext ctx) {
+    for (Map.Entry<String, StateMachine<SignalExternalData>> entry : externalSignals.entrySet()) {
+      if (entry.getValue().getState() != State.INITIATED) {
+        continue;
+      }
+      if (!releasedSignalExternalTimeSkippingLocks.add(entry.getKey())) {
+        continue;
+      }
+      ctx.unlockTimer("processSignalExternalWorkflowExecution");
+    }
+  }
+
+  /**
+   * Releases the {@code processScheduleActivityTask} lock for {@code scheduledEventId} at most once
+   * across completion and timeout races.
+   *
+   * @return true if this call performed the unlock
+   */
+  private boolean releaseScheduleActivityTimeSkippingLockOnce(
+      long scheduledEventId, String caller) {
+    if (!releasedScheduleActivityTimeSkippingLocks.add(scheduledEventId)) {
+      return false;
+    }
+    try {
+      timerService.unlockTimeSkipping(caller);
+      return true;
+    } catch (IllegalStateException unbalanced) {
+      log.warn(
+          "Ignoring unbalanced schedule-activity time-skipping unlock for scheduledEventId={};"
+              + " caller={}",
+          scheduledEventId,
+          caller);
+      return false;
+    }
+  }
+
+  /**
+   * Releases the replacement {@code activityRetryTimer} lock at most once. No-op if that lock was
+   * never taken or was already released by a committed {@code ctx.unlockTimer}.
+   */
+  private boolean releaseActivityRetryTimeSkippingLockOnce(long scheduledEventId, String caller) {
+    if (!heldActivityRetryTimeSkippingLocks.remove(scheduledEventId)) {
+      return false;
+    }
+    try {
+      timerService.unlockTimeSkipping(caller);
+      return true;
+    } catch (IllegalStateException unbalanced) {
+      log.warn(
+          "Ignoring unbalanced activity-retry time-skipping unlock for scheduledEventId={};"
+              + " caller={}",
+          scheduledEventId,
+          caller);
+      return false;
+    }
+  }
+
+  private void markActivityRetryTimeSkippingLockReleased(long scheduledEventId) {
+    heldActivityRetryTimeSkippingLocks.remove(scheduledEventId);
+  }
+
+  /**
+   * Releases the {@code processScheduleActivityTask} time-skipping lock when an activity completion
+   * reaches a workflow that is already closed.
+   *
+   * <p>The matching unlock is normally queued inside the activity completion update. Terminal
+   * workflows reject that update before the unlock is committed. Multiple timeout callbacks may
+   * also observe the same closed workflow; unlock at most once per scheduled activity.
+   */
+  private void unlockScheduleActivityTimerIfWorkflowAlreadyClosed(
+      StatusRuntimeException e, long scheduledEventId) {
+    if (e.getStatus().getCode() != Status.Code.NOT_FOUND) {
+      return;
+    }
+    // Terminal workflows reject the update before unlock commits. An open workflow can still
+    // lose the unlock when a buffered WFT drops timerLocks after the activity was already
+    // removed from the pending map.
+    if (isTerminalState() || !activities.containsKey(scheduledEventId)) {
+      releaseScheduleActivityTimeSkippingLockOnce(scheduledEventId, "processScheduleActivityTask");
+      releaseActivityRetryTimeSkippingLockOnce(scheduledEventId, "activityRetryTimer");
+    }
+  }
+
+  private void unlockScheduleActivityTimerIfWorkflowAlreadyClosedByActivityId(
+      StatusRuntimeException e, String activityId) {
+    if (e.getStatus().getCode() != Status.Code.NOT_FOUND) {
+      return;
+    }
+    lock.lock();
+    try {
+      Long scheduledEventId = activityById.get(activityId);
+      if (scheduledEventId == null) {
+        return;
+      }
+      if (!isTerminalState() && activities.containsKey(scheduledEventId)) {
+        return;
+      }
+      releaseScheduleActivityTimeSkippingLockOnce(scheduledEventId, "processScheduleActivityTask");
+      releaseActivityRetryTimeSkippingLockOnce(scheduledEventId, "activityRetryTimer");
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private void updateUnlockingScheduleActivityTimerOnClosedWorkflow(
+      long scheduledEventId, UpdateProcedure updater) {
+    try {
+      update(updater);
+    } catch (StatusRuntimeException e) {
+      unlockScheduleActivityTimerIfWorkflowAlreadyClosed(e, scheduledEventId);
+      throw e;
+    }
+  }
+
+  private void updateUnlockingScheduleActivityTimerOnClosedWorkflowByActivityId(
+      String activityId, UpdateProcedure updater) {
+    try {
+      update(updater);
+    } catch (StatusRuntimeException e) {
+      unlockScheduleActivityTimerIfWorkflowAlreadyClosedByActivityId(e, activityId);
+      throw e;
+    }
+  }
+
+  private boolean releaseStartChildTimeSkippingLockOnce(long initiatedEventId, String caller) {
+    if (!releasedStartChildTimeSkippingLocks.add(initiatedEventId)) {
+      return false;
+    }
+    try {
+      timerService.unlockTimeSkipping(caller);
+      return true;
+    } catch (IllegalStateException unbalanced) {
+      log.warn(
+          "Ignoring unbalanced start-child time-skipping unlock for initiatedEventId={}; caller={}",
+          initiatedEventId,
+          caller);
+      return false;
+    }
+  }
+
+  private void markStartChildTimeSkippingLockReleased(long initiatedEventId) {
+    releasedStartChildTimeSkippingLocks.add(initiatedEventId);
+  }
+
+  private void unlockStartChildTimerIfWorkflowAlreadyClosed(
+      StatusRuntimeException e, long initiatedEventId) {
+    if (e.getStatus().getCode() == Status.Code.NOT_FOUND && isTerminalState()) {
+      releaseStartChildTimeSkippingLockOnce(initiatedEventId, "processStartChildWorkflow");
+    }
+  }
+
+  @Override
+  public void releaseStartChildTimeSkippingLock(long initiatedEventId) {
+    releaseStartChildTimeSkippingLockOnce(initiatedEventId, "processStartChildWorkflow");
+  }
+
+  private void releaseWorkflowTaskTimeSkippingLockIfHeld(String caller) {
+    lock.lock();
+    try {
+      if (!workflowTaskTimeSkippingLocked) {
+        return;
+      }
+      workflowTaskTimeSkippingLocked = false;
+      try {
+        timerService.unlockTimeSkipping(caller);
+      } catch (IllegalStateException unbalanced) {
+        log.warn("Ignoring unbalanced workflow-task time-skipping unlock; caller={}", caller);
+      }
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private boolean releaseSignalExternalTimeSkippingLockOnce(String signalId, String caller) {
+    if (!releasedSignalExternalTimeSkippingLocks.add(signalId)) {
+      return false;
+    }
+    try {
+      timerService.unlockTimeSkipping(caller);
+      return true;
+    } catch (IllegalStateException unbalanced) {
+      log.warn(
+          "Ignoring unbalanced signal-external time-skipping unlock for signalId={}; caller={}",
+          signalId,
+          caller);
+      return false;
+    }
+  }
+
+  private void markSignalExternalTimeSkippingLockReleased(String signalId) {
+    releasedSignalExternalTimeSkippingLocks.add(signalId);
+  }
+
+  private void unlockSignalExternalTimerIfWorkflowAlreadyClosed(
+      StatusRuntimeException e, String signalId) {
+    if (e.getStatus().getCode() == Status.Code.NOT_FOUND && isTerminalState()) {
+      releaseSignalExternalTimeSkippingLockOnce(signalId, "processSignalExternalWorkflowExecution");
+    }
+  }
+
+  /**
+   * Runs a parent-side child update and ensures {@code processStartChildWorkflow} is released if
+   * the parent is already closed. Safe for Started, fail-start, and terminal child callbacks: the
+   * once-set prevents double-unlock when Started already released the lock.
+   */
+  private void updateUnlockingStartChildTimerOnClosedWorkflow(
+      long initiatedEventId, UpdateProcedure updater) {
+    try {
+      update(updater);
+      markStartChildTimeSkippingLockReleased(initiatedEventId);
+    } catch (StatusRuntimeException e) {
+      unlockStartChildTimerIfWorkflowAlreadyClosed(e, initiatedEventId);
+      throw e;
+    }
+  }
+
   private void update(boolean completeWorkflowTaskUpdate, UpdateProcedure updater, String caller) {
     String callerInfo = "Command Update from " + caller;
     lock.lock();
@@ -350,8 +663,11 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
         // considered timed out,
         // we buffer the events and wait till the finish of the workflow task
         workflowTaskStateMachine.getData().bufferedEvents.add(ctx);
-        ctx.fireCallbacks(0);
-        store.applyTimersAndLocks(ctx);
+        try {
+          ctx.fireCallbacks(0);
+        } finally {
+          store.applyTimersAndLocks(ctx);
+        }
       } else {
         // if there is no concurrent workflow task in progress - apply events to the history
         nextEventId = ctx.commitChanges(store);
@@ -531,9 +847,7 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
             }
             workflowTaskStateMachine.getData().updateRequest.clear();
 
-            for (RequestContext deferredCtx : workflowTaskStateMachine.getData().bufferedEvents) {
-              ctx.add(deferredCtx);
-            }
+            boolean hadBufferedEvents = mergeBufferedEvents(ctx);
             WorkflowTaskData data = this.workflowTaskStateMachine.getData();
 
             boolean completed =
@@ -541,11 +855,16 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
                     || workflow.getState() == StateMachines.State.FAILED
                     || workflow.getState() == StateMachines.State.CANCELED;
             if (!completed
-                && ((ctx.isNeedWorkflowTask()
-                        || !workflowTaskStateMachine.getData().bufferedEvents.isEmpty())
+                && ((ctx.isNeedWorkflowTask() || hadBufferedEvents)
                     || !workflowTaskStateMachine.getData().updateRequestBuffer.isEmpty()
                     || request.getForceCreateNewWorkflowTask())) {
               scheduleWorkflowTask(ctx);
+            }
+            // Continue-as-new is terminal but not in the completed set above. Never-started
+            // activities scheduled in this same task would otherwise leak their schedule lock.
+            if (isTerminalState()) {
+              releaseInitiatedActivityTimeSkippingLocks(ctx);
+              releaseInitiatedSignalExternalTimeSkippingLocks(ctx);
             }
 
             workflowTaskStateMachine.getData().bufferedEvents.clear();
@@ -612,6 +931,7 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
                 }));
           } finally {
             ctx.unlockTimer("completeWorkflowTask");
+            syncWorkflowTaskTimeSkippingLockedFlag();
           }
         },
         request.hasStickyAttributes() ? request.getStickyAttributes() : null);
@@ -1240,6 +1560,8 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
                 service.signalExternalWorkflowExecution(signalId, a, this);
               } catch (Exception e) {
                 log.error("Failure signalling an external workflow execution", e);
+                releaseSignalExternalTimeSkippingLockOnce(
+                    signalId, "processSignalExternalWorkflowExecution");
               }
             });
     ctx.lockTimer("processSignalExternalWorkflowExecution");
@@ -1247,25 +1569,37 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
 
   @Override
   public void completeSignalExternalWorkflowExecution(String signalId, String runId) {
-    update(
-        ctx -> {
-          StateMachine<SignalExternalData> signal = getSignal(signalId);
-          signal.action(Action.COMPLETE, ctx, runId, 0);
-          scheduleWorkflowTask(ctx);
-          ctx.unlockTimer("completeSignalExternalWorkflowExecution");
-        });
+    try {
+      update(
+          ctx -> {
+            StateMachine<SignalExternalData> signal = getSignal(signalId);
+            signal.action(Action.COMPLETE, ctx, runId, 0);
+            scheduleWorkflowTask(ctx);
+            ctx.unlockTimer("completeSignalExternalWorkflowExecution");
+          });
+      markSignalExternalTimeSkippingLockReleased(signalId);
+    } catch (StatusRuntimeException e) {
+      unlockSignalExternalTimerIfWorkflowAlreadyClosed(e, signalId);
+      throw e;
+    }
   }
 
   @Override
   public void failSignalExternalWorkflowExecution(
       String signalId, SignalExternalWorkflowExecutionFailedCause cause) {
-    update(
-        ctx -> {
-          StateMachine<SignalExternalData> signal = getSignal(signalId);
-          signal.action(Action.FAIL, ctx, cause, 0);
-          scheduleWorkflowTask(ctx);
-          ctx.unlockTimer("failSignalExternalWorkflowExecution");
-        });
+    try {
+      update(
+          ctx -> {
+            StateMachine<SignalExternalData> signal = getSignal(signalId);
+            signal.action(Action.FAIL, ctx, cause, 0);
+            scheduleWorkflowTask(ctx);
+            ctx.unlockTimer("failSignalExternalWorkflowExecution");
+          });
+      markSignalExternalTimeSkippingLockReleased(signalId);
+    } catch (StatusRuntimeException e) {
+      unlockSignalExternalTimerIfWorkflowAlreadyClosed(e, signalId);
+      throw e;
+    }
   }
 
   private StateMachine<SignalExternalData> getSignal(String signalId) {
@@ -1306,10 +1640,7 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
               .build();
     }
     workflowTaskStateMachine.action(Action.FAIL, ctx, request, 0);
-    for (RequestContext deferredCtx : workflowTaskStateMachine.getData().bufferedEvents) {
-      ctx.add(deferredCtx);
-    }
-    workflowTaskStateMachine.getData().bufferedEvents.clear();
+    mergeBufferedEvents(ctx);
     if (isGrpcMessageTooLarge) {
       workflow.action(
           Action.TERMINATE,
@@ -1322,6 +1653,13 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
       scheduleWorkflowTask(ctx);
     }
     ctx.unlockTimer("failWorkflowTask"); // Unlock timer associated with the workflow task
+    syncWorkflowTaskTimeSkippingLockedFlag();
+  }
+
+  /** Aligns the WFT lock flag with whether a workflow task is still outstanding. */
+  private void syncWorkflowTaskTimeSkippingLockedFlag() {
+    State s = workflowTaskStateMachine.getState();
+    workflowTaskTimeSkippingLocked = (s == State.INITIATED || s == State.STARTED);
   }
 
   // TODO: insert a single  workflow task timeout into the history
@@ -1344,18 +1682,25 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
                 .removeIf(queryEntry -> queryEntry.getValue().getResult().isCancelled());
             workflowTaskStateMachine.action(
                 StateMachines.Action.TIME_OUT, ctx, TimeoutType.TIMEOUT_TYPE_START_TO_CLOSE, 0);
+            mergeBufferedEvents(ctx);
             scheduleWorkflowTask(ctx);
             ctx.unlockTimer(
                 "timeoutWorkflowTask"); // Unlock timer associated with the workflow task
+            // scheduleWorkflowTask may have re-locked for the replacement task.
+            syncWorkflowTaskTimeSkippingLockedFlag();
           },
           null); // reset sticky attributes to null
     } catch (StatusRuntimeException e) {
-      if (e.getStatus().getCode() != Status.Code.NOT_FOUND) {
+      if (e.getStatus().getCode() == Status.Code.NOT_FOUND) {
+        // Terminal workflow: the scheduleWorkflowTask unlock never committed.
+        if (isTerminalState()) {
+          releaseWorkflowTaskTimeSkippingLockIfHeld("scheduleWorkflowTask");
+        }
+      } else {
         // Cannot fail to timer threads
         log.error(
             "Failure trying to timeout a workflow task scheduledEventId=" + scheduledEventId, e);
       }
-      // Expected as timers are not removed
     } catch (Exception e) {
       // Cannot fail to timer threads
       log.error(
@@ -1365,7 +1710,8 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
 
   @Override
   public void childWorkflowStarted(ChildWorkflowExecutionStartedEventAttributes a) {
-    update(
+    updateUnlockingStartChildTimerOnClosedWorkflow(
+        a.getInitiatedEventId(),
         ctx -> {
           StateMachine<ChildWorkflowData> child = getChildWorkflow(a.getInitiatedEventId());
           child.action(StateMachines.Action.START, ctx, a, 0);
@@ -1379,7 +1725,8 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
   @Override
   public void childWorkflowFailed(
       String activityId, ChildWorkflowExecutionFailedEventAttributes a) {
-    update(
+    updateUnlockingStartChildTimerOnClosedWorkflow(
+        a.getInitiatedEventId(),
         ctx -> {
           StateMachine<ChildWorkflowData> child = getChildWorkflow(a.getInitiatedEventId());
           child.action(StateMachines.Action.FAIL, ctx, a, 0);
@@ -1392,7 +1739,8 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
   @Override
   public void childWorkflowTimedOut(
       String activityId, ChildWorkflowExecutionTimedOutEventAttributes a) {
-    update(
+    updateUnlockingStartChildTimerOnClosedWorkflow(
+        a.getInitiatedEventId(),
         ctx -> {
           StateMachine<ChildWorkflowData> child = getChildWorkflow(a.getInitiatedEventId());
           child.action(Action.TIME_OUT, ctx, a.getRetryState(), 0);
@@ -1405,7 +1753,8 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
   @Override
   public void failStartChildWorkflow(
       String childId, StartChildWorkflowExecutionFailedEventAttributes a) {
-    update(
+    updateUnlockingStartChildTimerOnClosedWorkflow(
+        a.getInitiatedEventId(),
         ctx -> {
           StateMachine<ChildWorkflowData> child = getChildWorkflow(a.getInitiatedEventId());
           child.action(StateMachines.Action.FAIL, ctx, a, 0);
@@ -1418,7 +1767,8 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
   @Override
   public void childWorkflowCompleted(
       String activityId, ChildWorkflowExecutionCompletedEventAttributes a) {
-    update(
+    updateUnlockingStartChildTimerOnClosedWorkflow(
+        a.getInitiatedEventId(),
         ctx -> {
           StateMachine<ChildWorkflowData> child = getChildWorkflow(a.getInitiatedEventId());
           child.action(StateMachines.Action.COMPLETE, ctx, a, 0);
@@ -1431,7 +1781,8 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
   @Override
   public void childWorkflowCanceled(
       String activityId, ChildWorkflowExecutionCanceledEventAttributes a) {
-    update(
+    updateUnlockingStartChildTimerOnClosedWorkflow(
+        a.getInitiatedEventId(),
         ctx -> {
           StateMachine<ChildWorkflowData> child = getChildWorkflow(a.getInitiatedEventId());
           child.action(StateMachines.Action.CANCEL, ctx, a, 0);
@@ -1612,9 +1963,10 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
                       .childWorkflowFailed(ctx.getExecutionId().getWorkflowId().getWorkflowId(), a);
                 } catch (StatusRuntimeException e) {
                   // Parent might already close
-                  if (e.getStatus().getCode() != Status.Code.NOT_FOUND) {
-                    log.error("Failure reporting child failure", e);
-                  }
+                  unlockTimeSkippingIfParentAlreadyClosed(
+                      e,
+                      "processFailWorkflowExecution notify parent",
+                      "Failure reporting child failure");
                 } catch (Throwable e) {
                   log.error("Failure reporting child failure", e);
                 }
@@ -1660,9 +2012,10 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
                           ctx.getExecutionId().getWorkflowId().getWorkflowId(), a);
                 } catch (StatusRuntimeException e) {
                   // Parent might already close
-                  if (e.getStatus().getCode() != Status.Code.NOT_FOUND) {
-                    log.error("Failure reporting child completion", e);
-                  }
+                  unlockTimeSkippingIfParentAlreadyClosed(
+                      e,
+                      "processCompleteWorkflowExecution notify parent",
+                      "Failure reporting child completion");
                 } catch (Throwable e) {
                   log.error("Failure reporting child completion", e);
                 }
@@ -1737,9 +2090,10 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
                           ctx.getExecutionId().getWorkflowId().getWorkflowId(), a);
                 } catch (StatusRuntimeException e) {
                   // Parent might already close
-                  if (e.getStatus().getCode() != Status.Code.NOT_FOUND) {
-                    log.error("Failure reporting child cancellation", e);
-                  }
+                  unlockTimeSkippingIfParentAlreadyClosed(
+                      e,
+                      "processCancelWorkflowExecution notify parent",
+                      "Failure reporting child cancellation");
                 } catch (Throwable e) {
                   log.error("Failure reporting child cancellation", e);
                 }
@@ -2053,37 +2407,68 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
     // Do not lock if there is an outstanding workflow task.
     if (beforeState == State.NONE && workflowTaskStateMachine.getState() == State.INITIATED) {
       ctx.lockTimer("scheduleWorkflowTask");
+      workflowTaskTimeSkippingLocked = true;
     }
+  }
+
+  private boolean mergeBufferedEvents(RequestContext ctx) {
+    java.util.List<RequestContext> buffered = workflowTaskStateMachine.getData().bufferedEvents;
+    boolean hadBufferedEvents = !buffered.isEmpty();
+    for (RequestContext deferredCtx : buffered) {
+      ctx.add(deferredCtx);
+    }
+    buffered.clear();
+    return hadBufferedEvents;
   }
 
   @Override
   public void startActivityTask(
       PollActivityTaskQueueResponseOrBuilder task, PollActivityTaskQueueRequest pollRequest) {
-    update(
-        ctx -> {
-          String activityId = task.getActivityId();
-          StateMachine<ActivityTaskData> activityStateMachine = getPendingActivityById(activityId);
-          activityStateMachine.action(StateMachines.Action.START, ctx, pollRequest, 0);
-          ActivityTaskData data = activityStateMachine.getData();
-          data.identity = pollRequest.getIdentity();
-          Duration startToCloseTimeout =
-              ProtobufTimeUtils.toJavaDuration(data.scheduledEvent.getStartToCloseTimeout());
-          Duration heartbeatTimeout =
-              ProtobufTimeUtils.toJavaDuration(data.scheduledEvent.getHeartbeatTimeout());
-          long scheduledEventId = activityStateMachine.getData().scheduledEventId;
-          if (startToCloseTimeout.compareTo(Duration.ZERO) > 0) {
-            int attempt = data.getAttempt();
-            ctx.addTimer(
-                startToCloseTimeout,
-                () -> {
-                  timeoutActivity(
-                      scheduledEventId, TimeoutType.TIMEOUT_TYPE_START_TO_CLOSE, attempt);
-                },
-                "Activity StartToCloseTimeout");
+    try {
+      update(
+          ctx -> {
+            String activityId = task.getActivityId();
+            StateMachine<ActivityTaskData> activityStateMachine =
+                getPendingActivityById(activityId);
+            activityStateMachine.action(StateMachines.Action.START, ctx, pollRequest, 0);
+            ActivityTaskData data = activityStateMachine.getData();
+            data.identity = pollRequest.getIdentity();
+            Duration startToCloseTimeout =
+                ProtobufTimeUtils.toJavaDuration(data.scheduledEvent.getStartToCloseTimeout());
+            Duration heartbeatTimeout =
+                ProtobufTimeUtils.toJavaDuration(data.scheduledEvent.getHeartbeatTimeout());
+            long scheduledEventId = activityStateMachine.getData().scheduledEventId;
+            if (startToCloseTimeout.compareTo(Duration.ZERO) > 0) {
+              int attempt = data.getAttempt();
+              ctx.addTimer(
+                  startToCloseTimeout,
+                  () -> {
+                    timeoutActivity(
+                        scheduledEventId, TimeoutType.TIMEOUT_TYPE_START_TO_CLOSE, attempt);
+                  },
+                  "Activity StartToCloseTimeout");
+            }
+            updateHeartbeatTimer(
+                ctx, scheduledEventId, activityStateMachine, startToCloseTimeout, heartbeatTimeout);
+          });
+    } catch (StatusRuntimeException e) {
+      // Safety net: activity task arrived after the run closed (e.g. Schedule + ContinueAsNew in
+      // one workflow task). Matching unlock is normally releaseInitiatedActivityTimeSkippingLocks.
+      if (e.getStatus().getCode() == Status.Code.NOT_FOUND && isTerminalState()) {
+        lock.lock();
+        try {
+          Long scheduledEventId = activityById.get(task.getActivityId());
+          if (scheduledEventId != null) {
+            releaseScheduleActivityTimeSkippingLockOnce(
+                scheduledEventId, "processScheduleActivityTask");
+            releaseActivityRetryTimeSkippingLockOnce(scheduledEventId, "activityRetryTimer");
           }
-          updateHeartbeatTimer(
-              ctx, scheduledEventId, activityStateMachine, startToCloseTimeout, heartbeatTimeout);
-        });
+        } finally {
+          lock.unlock();
+        }
+      }
+      throw e;
+    }
   }
 
   @Override
@@ -2129,7 +2514,8 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
   @Override
   public void completeActivityTask(
       long scheduledEventId, RespondActivityTaskCompletedRequest request) {
-    update(
+    updateUnlockingScheduleActivityTimerOnClosedWorkflow(
+        scheduledEventId,
         ctx -> {
           StateMachine<ActivityTaskData> activity =
               getPendingActivityByScheduledEventId(scheduledEventId);
@@ -2138,25 +2524,32 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
           removeActivity(scheduledEventId);
           scheduleWorkflowTask(ctx);
           ctx.unlockTimer("completeActivityTask");
+          markScheduleActivityTimeSkippingLockReleased(scheduledEventId);
+          markActivityRetryTimeSkippingLockReleased(scheduledEventId);
         });
   }
 
   @Override
   public void completeActivityTaskById(
       String activityId, RespondActivityTaskCompletedByIdRequest request) {
-    update(
+    updateUnlockingScheduleActivityTimerOnClosedWorkflowByActivityId(
+        activityId,
         ctx -> {
           StateMachine<ActivityTaskData> activity = getPendingActivityById(activityId);
+          long scheduledEventId = activity.getData().scheduledEventId;
           activity.action(StateMachines.Action.COMPLETE, ctx, request, 0);
-          removeActivity(activity.getData().scheduledEventId);
+          removeActivity(scheduledEventId);
           scheduleWorkflowTask(ctx);
           ctx.unlockTimer("completeActivityTaskById");
+          markScheduleActivityTimeSkippingLockReleased(scheduledEventId);
+          markActivityRetryTimeSkippingLockReleased(scheduledEventId);
         });
   }
 
   @Override
   public void failActivityTask(long scheduledEventId, RespondActivityTaskFailedRequest request) {
-    update(
+    updateUnlockingScheduleActivityTimerOnClosedWorkflow(
+        scheduledEventId,
         ctx -> {
           StateMachine<ActivityTaskData> activity =
               getPendingActivityByScheduledEventId(scheduledEventId);
@@ -2170,6 +2563,8 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
           }
           // Allow time skipping when waiting for retry
           ctx.unlockTimer("failActivityTask");
+          markScheduleActivityTimeSkippingLockReleased(scheduledEventId);
+          markActivityRetryTimeSkippingLockReleased(scheduledEventId);
         });
   }
 
@@ -2191,6 +2586,7 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
             // TODO this lock is getting releases somewhere on the activity completion.
             // We should rework it on passing the lockHandle downstream and using it for the release
             update(ctx1 -> ctx1.addActivityTask(data.activityTask));
+            heldActivityRetryTimeSkippingLocks.add(activity.getData().scheduledEventId);
           } catch (StatusRuntimeException e) {
             // NOT_FOUND is expected as timers are not removed
             if (e.getStatus().getCode() != Status.Code.NOT_FOUND) {
@@ -2215,25 +2611,30 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
   @Override
   public void failActivityTaskById(
       String activityId, RespondActivityTaskFailedByIdRequest request) {
-    update(
+    updateUnlockingScheduleActivityTimerOnClosedWorkflowByActivityId(
+        activityId,
         ctx -> {
           StateMachine<ActivityTaskData> activity = getPendingActivityById(activityId);
           throwIfActivityNotInFlightState(activity.getState());
+          long scheduledEventId = activity.getData().scheduledEventId;
           activity.action(StateMachines.Action.FAIL, ctx, request, 0);
           if (isTerminalState(activity.getState())) {
-            removeActivity(activity.getData().scheduledEventId);
+            removeActivity(scheduledEventId);
             scheduleWorkflowTask(ctx);
           } else {
             addActivityRetryTimer(ctx, activity);
           }
           ctx.unlockTimer("failActivityTaskById");
+          markScheduleActivityTimeSkippingLockReleased(scheduledEventId);
+          markActivityRetryTimeSkippingLockReleased(scheduledEventId);
         });
   }
 
   @Override
   public void cancelActivityTask(
       long scheduledEventId, RespondActivityTaskCanceledRequest request) {
-    update(
+    updateUnlockingScheduleActivityTimerOnClosedWorkflow(
+        scheduledEventId,
         ctx -> {
           StateMachine<ActivityTaskData> activity =
               getPendingActivityByScheduledEventId(scheduledEventId);
@@ -2243,20 +2644,26 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
           removeActivity(scheduledEventId);
           scheduleWorkflowTask(ctx);
           ctx.unlockTimer("cancelActivityTask");
+          markScheduleActivityTimeSkippingLockReleased(scheduledEventId);
+          markActivityRetryTimeSkippingLockReleased(scheduledEventId);
         });
   }
 
   @Override
   public void cancelActivityTaskById(
       String activityId, RespondActivityTaskCanceledByIdRequest request) {
-    update(
+    updateUnlockingScheduleActivityTimerOnClosedWorkflowByActivityId(
+        activityId,
         ctx -> {
           StateMachine<ActivityTaskData> activity = getPendingActivityById(activityId);
           throwIfActivityNotInFlightState(activity.getState());
+          long scheduledEventId = activity.getData().scheduledEventId;
           activity.action(StateMachines.Action.CANCEL, ctx, request, 0);
-          removeActivity(activity.getData().scheduledEventId);
+          removeActivity(scheduledEventId);
           scheduleWorkflowTask(ctx);
           ctx.unlockTimer("cancelActivityTaskById");
+          markScheduleActivityTimeSkippingLockReleased(scheduledEventId);
+          markActivityRetryTimeSkippingLockReleased(scheduledEventId);
         });
   }
 
@@ -2325,17 +2732,28 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
             }
           });
     } catch (StatusRuntimeException e) {
-      // NOT_FOUND is expected as timers are not removed
-      if (e.getStatus().getCode() != Status.Code.NOT_FOUND) {
+      // NOT_FOUND is expected as timers are not removed. If the workflow is already closed,
+      // release the schedule lock at most once — completion and every timeout type can race.
+      if (e.getStatus().getCode() == Status.Code.NOT_FOUND) {
+        if (isTerminalState() || !activities.containsKey(scheduledEventId)) {
+          releaseScheduleActivityTimeSkippingLockOnce(
+              scheduledEventId, "processScheduleActivityTask");
+          releaseActivityRetryTimeSkippingLockOnce(scheduledEventId, "activityRetryTimer");
+        }
+        unlockTimer = false;
+      } else {
         log.error("Failure trying to add task for an activity retry", e);
+        unlockTimer = false;
       }
-      unlockTimer = false;
     } catch (Exception e) {
       // Cannot fail to timer threads
       log.error("Failure trying to timeout an activity", e);
     } finally {
       if (unlockTimer) {
-        timerService.unlockTimeSkipping("timeoutActivity: " + scheduledEventId);
+        releaseScheduleActivityTimeSkippingLockOnce(
+            scheduledEventId, "timeoutActivity: " + scheduledEventId);
+        releaseActivityRetryTimeSkippingLockOnce(
+            scheduledEventId, "timeoutActivity retry: " + scheduledEventId);
       }
     }
   }
@@ -2645,6 +3063,9 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
             workflow.action(StateMachines.Action.TIME_OUT, ctx, RetryState.RETRY_STATE_TIMEOUT, 0);
             workflowTaskStateMachine.getData().workflowCompleted = true;
             processWorkflowCompletionCallbacks(ctx);
+            releaseOutstandingWorkflowTaskTimeSkippingLock(ctx);
+            releaseInitiatedActivityTimeSkippingLocks(ctx);
+            releaseInitiatedSignalExternalTimeSkippingLocks(ctx);
             if (parent.isPresent()) {
               ctx.lockTimer("timeoutWorkflow notify parent"); // unlocked by the parent
             }
@@ -2654,6 +3075,18 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
       // Cannot fail to timer threads
       log.error("Failure trying to timeout a workflow", e);
     }
+  }
+
+  /**
+   * Force-completion paths (timeout/terminate) do not run workflow-task complete/fail unlocks. If a
+   * {@code scheduleWorkflowTask} lock is still held, release it with the completing update.
+   */
+  private void releaseOutstandingWorkflowTaskTimeSkippingLock(RequestContext ctx) {
+    if (!workflowTaskTimeSkippingLocked) {
+      return;
+    }
+    workflowTaskTimeSkippingLocked = false;
+    ctx.unlockTimer("scheduleWorkflowTask");
   }
 
   private void reportWorkflowTimeoutToParent(RequestContext ctx) {
@@ -2672,9 +3105,8 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
       parent.get().childWorkflowTimedOut(ctx.getExecutionId().getWorkflowId().getWorkflowId(), a);
     } catch (StatusRuntimeException e) {
       // NOT_FOUND is expected as parent might already close
-      if (e.getStatus().getCode() != Status.Code.NOT_FOUND) {
-        log.error("Failure reporting child timing out", e);
-      }
+      unlockTimeSkippingIfParentAlreadyClosed(
+          e, "timeoutWorkflow notify parent", "Failure reporting child timing out");
     } catch (Exception e) {
       log.error("Failure reporting child timing out", e);
     }
@@ -2964,6 +3396,9 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
           workflow.action(Action.TERMINATE, ctx, request, 0);
           workflowTaskStateMachine.getData().workflowCompleted = true;
           processWorkflowCompletionCallbacks(ctx);
+          releaseOutstandingWorkflowTaskTimeSkippingLock(ctx);
+          releaseInitiatedActivityTimeSkippingLocks(ctx);
+          releaseInitiatedSignalExternalTimeSkippingLocks(ctx);
         });
   }
 

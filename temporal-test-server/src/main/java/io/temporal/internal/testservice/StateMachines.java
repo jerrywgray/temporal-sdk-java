@@ -1290,12 +1290,21 @@ class StateMachines {
                         .failStartChildWorkflow(data.initiatedEvent.getWorkflowId(), failRequest);
                   } catch (Throwable ee) {
                     log.error("Unexpected failure inserting failStart for a child workflow", ee);
+                    // failStart normally unlocks; if it could not run, release explicitly.
+                    ctx.getWorkflowMutableState()
+                        .releaseStartChildTimeSkippingLock(initiatedEventId);
                   }
                 } else {
                   log.error("Unexpected failure starting a child workflow", e);
+                  ctx.getWorkflowMutableState().releaseStartChildTimeSkippingLock(initiatedEventId);
                 }
               } catch (Exception e) {
                 log.error("Unexpected failure starting a child workflow", e);
+                try {
+                  ctx.getWorkflowMutableState().releaseStartChildTimeSkippingLock(initiatedEventId);
+                } catch (Throwable ignored) {
+                  // Best-effort unlock for time-skipping lock accounting.
+                }
               }
             });
   }

@@ -26,6 +26,7 @@ dependencies {
     testImplementation "org.mockito:mockito-core:${mockitoVersion}"
 
     testRuntimeOnly group: 'ch.qos.logback', name: 'logback-classic', version: "${logbackVersion}"
+    runtimeOnly group: 'ch.qos.logback', name: 'logback-classic', version: "${logbackVersion}"
 }
 
 application {
@@ -39,6 +40,21 @@ jar {
     manifest {
         attributes("Main-Class": application.getMainClass().get())
     }
+}
+
+// Local runnable uber-jar for dropping into downstream repos that launch the test server directly.
+tasks.register('standaloneJar', Jar) {
+    archiveClassifier.set('standalone')
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    manifest {
+        attributes('Main-Class': application.getMainClass().get())
+    }
+    from sourceSets.main.output
+    dependsOn configurations.runtimeClasspath
+    from {
+        configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) }
+    }
+    exclude 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA', '**/*.proto'
 }
 
 // Needed to include generated files into the source jar

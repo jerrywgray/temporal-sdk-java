@@ -71,6 +71,9 @@ interface SelfAdvancingTimer {
 
   void getDiagnostics(StringBuilder result);
 
+  /** Snapshot of the current lock count and recent lock/unlock callers. */
+  String describeLocks();
+
   void shutdown();
 }
 
