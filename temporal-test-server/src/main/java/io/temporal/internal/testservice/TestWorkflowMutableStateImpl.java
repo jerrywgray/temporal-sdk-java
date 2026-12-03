@@ -819,32 +819,22 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
             return;
           }
 
-          for (Command command : commands) {
-            CommandVerifier.InvalidCommandResult invalidCommandResult =
-                commandVerifier.verifyCommand(ctx, command);
-            if (invalidCommandResult != null) {
-              failWorkflowTaskWithAReason(
-                  invalidCommandResult.getWorkflowTaskFailedCause(),
-                  invalidCommandResult.getEventAttributesFailure(),
-                  ctx,
-                  request,
-                  true);
-              ctx.setExceptionIfEmpty(invalidCommandResult.getClientException());
-              return;
-            }
+          CommandVerifier.InvalidCommandResult invalidCommandResult =
+              findInvalidCommand(ctx, commands);
+          if (invalidCommandResult != null) {
+            failWorkflowTaskWithAReason(
+                invalidCommandResult.getWorkflowTaskFailedCause(),
+                invalidCommandResult.getEventAttributesFailure(),
+                ctx,
+                request,
+                true);
+            ctx.setExceptionIfEmpty(invalidCommandResult.getClientException());
+            return;
           }
 
           long workflowTaskCompletedId = ctx.getNextEventId() - 1;
           try {
-            workflowTaskStateMachine.action(StateMachines.Action.COMPLETE, ctx, request, 0);
-            for (Command command : commands) {
-              processCommand(
-                  ctx, command, messages, request.getIdentity(), workflowTaskCompletedId);
-            }
-            // Any messages not processed in processCommand need to be handled after all commands
-            for (Message message : messages) {
-              processMessage(ctx, message, request.getIdentity(), workflowTaskCompletedId);
-            }
+            applyWorkflowTaskCompletion(ctx, request, commands, messages, workflowTaskCompletedId);
             workflowTaskStateMachine.getData().updateRequest.clear();
 
             boolean hadBufferedEvents = mergeBufferedEvents(ctx);
@@ -960,6 +950,195 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
         });
   }
 
+  /**
+   * Returns the first command that the real server would answer with a recorded {@code
+   * WorkflowTaskFailed}, checked before anything moves so the refusal costs nothing. Cancel
+   * commands are judged against the commands before them in the same completion and against events
+   * still buffered behind this workflow task.
+   */
+  @Nullable
+  private CommandVerifier.InvalidCommandResult findInvalidCommand(
+      RequestContext ctx, List<Command> commands) {
+    for (Command command : commands) {
+      CommandVerifier.InvalidCommandResult invalidCommandResult =
+          commandVerifier.verifyCommand(ctx, command);
+      if (invalidCommandResult != null) {
+        return invalidCommandResult;
+      }
+    }
+    return findUnresolvableCancelCommand(commands);
+  }
+
+  /**
+   * A cancel is resolvable when its target is still open, or when the target already finished while
+   * this workflow task was running and its finish event is buffered. The real server accepts the
+   * second case too: for a timer it drops the buffered {@code TimerFired} and records {@code
+   * TimerCanceled}; for an activity it records {@code ActivityTaskCancelRequested} ahead of the
+   * buffered finish. Anything else fails the workflow task with the matching {@code BAD_*} cause.
+   */
+  @Nullable
+  private CommandVerifier.InvalidCommandResult findUnresolvableCancelCommand(
+      List<Command> commands) {
+    Set<String> openTimerIds = new HashSet<>(timers.keySet());
+    Set<String> canceledBufferedTimerFires = new HashSet<>();
+    Set<Long> cancelRequestedActivities = new HashSet<>();
+    for (Command command : commands) {
+      switch (command.getCommandType()) {
+        case COMMAND_TYPE_START_TIMER:
+          openTimerIds.add(command.getStartTimerCommandAttributes().getTimerId());
+          break;
+        case COMMAND_TYPE_CANCEL_TIMER:
+          {
+            String timerId = command.getCancelTimerCommandAttributes().getTimerId();
+            boolean resolvable =
+                openTimerIds.remove(timerId)
+                    || (findBufferedTimerFired(timerId) != null
+                        && canceledBufferedTimerFires.add(timerId));
+            if (!resolvable) {
+              return invalidCancelCommand(
+                  WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_BAD_CANCEL_TIMER_ATTRIBUTES,
+                  "unknown timer id " + timerId);
+            }
+            break;
+          }
+        case COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK:
+          {
+            long scheduledEventId =
+                command.getRequestCancelActivityTaskCommandAttributes().getScheduledEventId();
+            StateMachine<ActivityTaskData> activity = activities.get(scheduledEventId);
+            boolean resolvable =
+                cancelRequestedActivities.add(scheduledEventId)
+                    && (activity != null
+                        ? activity.getState() != State.CANCELLATION_REQUESTED
+                        : hasBufferedActivityFinish(scheduledEventId));
+            if (!resolvable) {
+              return invalidCancelCommand(
+                  WorkflowTaskFailedCause
+                      .WORKFLOW_TASK_FAILED_CAUSE_BAD_REQUEST_CANCEL_ACTIVITY_ATTRIBUTES,
+                  "unknown or already cancel-requested activity scheduledEventId="
+                      + scheduledEventId);
+            }
+            break;
+          }
+        default:
+          break;
+      }
+    }
+    return null;
+  }
+
+  private static CommandVerifier.InvalidCommandResult invalidCancelCommand(
+      WorkflowTaskFailedCause cause, String detail) {
+    String message = ProtoEnumNameUtils.uniqueToSimplifiedName(cause) + ": " + detail;
+    return new CommandVerifier.InvalidCommandResult(
+        cause,
+        new ServerFailure(message, true),
+        Status.INVALID_ARGUMENT.withDescription(message).asRuntimeException());
+  }
+
+  @Nullable
+  private HistoryEvent findBufferedTimerFired(String timerId) {
+    for (RequestContext buffered : workflowTaskStateMachine.getData().bufferedEvents) {
+      for (HistoryEvent event : buffered.getEvents()) {
+        if (event.getEventType() == EVENT_TYPE_TIMER_FIRED
+            && event.getTimerFiredEventAttributes().getTimerId().equals(timerId)) {
+          return event;
+        }
+      }
+    }
+    return null;
+  }
+
+  private boolean hasBufferedActivityFinish(long scheduledEventId) {
+    for (RequestContext buffered : workflowTaskStateMachine.getData().bufferedEvents) {
+      for (HistoryEvent event : buffered.getEvents()) {
+        if (activityFinishScheduledEventId(event) == scheduledEventId) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private static long activityFinishScheduledEventId(HistoryEvent event) {
+    switch (event.getEventType()) {
+      case EVENT_TYPE_ACTIVITY_TASK_COMPLETED:
+        return event.getActivityTaskCompletedEventAttributes().getScheduledEventId();
+      case EVENT_TYPE_ACTIVITY_TASK_FAILED:
+        return event.getActivityTaskFailedEventAttributes().getScheduledEventId();
+      case EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT:
+        return event.getActivityTaskTimedOutEventAttributes().getScheduledEventId();
+      case EVENT_TYPE_ACTIVITY_TASK_CANCELED:
+        return event.getActivityTaskCanceledEventAttributes().getScheduledEventId();
+      default:
+        return NO_EVENT_ID;
+    }
+  }
+
+  /**
+   * Completes the workflow task and applies its commands. Anything refused here is refused before
+   * commit, so the events, timers and locks of this request are discarded with its context, but the
+   * in-memory state machines have already moved. Roll them back so the task stays {@code STARTED}:
+   * its start-to-close timeout then redelivers it and releases the {@code scheduleWorkflowTask}
+   * time-skipping lock. Without this the task sits at {@code NONE} with no timeout, no redelivery
+   * and the lock held forever.
+   */
+  private void applyWorkflowTaskCompletion(
+      RequestContext ctx,
+      RespondWorkflowTaskCompletedRequest request,
+      List<Command> commands,
+      List<Message> messages,
+      long workflowTaskCompletedId) {
+    CompletionRollback rollback = new CompletionRollback();
+    try {
+      workflowTaskStateMachine.action(StateMachines.Action.COMPLETE, ctx, request, 0);
+      for (Command command : commands) {
+        processCommand(ctx, command, messages, request.getIdentity(), workflowTaskCompletedId);
+      }
+      // Any messages not processed in processCommand need to be handled after all commands
+      for (Message message : messages) {
+        processMessage(ctx, message, request.getIdentity(), workflowTaskCompletedId);
+      }
+    } catch (RuntimeException e) {
+      rollback.restore();
+      throw e;
+    }
+  }
+
+  /**
+   * Snapshot of the in-memory state a workflow task completion moves before commit: the workflow
+   * task, timer and activity state machines and the maps that index them. Children, external
+   * signals and cancellations, Nexus operations and updates are not covered; {@link
+   * #findInvalidCommand} keeps the cancel commands, the known way to be refused on a racing peer,
+   * from reaching this point.
+   */
+  private final class CompletionRollback {
+    private final State workflowTaskState = workflowTaskStateMachine.getState();
+    private final Map<String, StateMachine<TimerData>> timersSnapshot = new HashMap<>(timers);
+    private final Map<StateMachine<TimerData>, State> timerStates = new HashMap<>();
+    private final Map<Long, StateMachine<ActivityTaskData>> activitiesSnapshot =
+        new HashMap<>(activities);
+    private final Map<StateMachine<ActivityTaskData>, State> activityStates = new HashMap<>();
+    private final Map<String, Long> activityByIdSnapshot = new HashMap<>(activityById);
+
+    CompletionRollback() {
+      timers.values().forEach(timer -> timerStates.put(timer, timer.getState()));
+      activities.values().forEach(activity -> activityStates.put(activity, activity.getState()));
+    }
+
+    void restore() {
+      workflowTaskStateMachine.rollbackTo(workflowTaskState);
+      timerStates.forEach(StateMachine::rollbackTo);
+      activityStates.forEach(StateMachine::rollbackTo);
+      timers.clear();
+      timers.putAll(timersSnapshot);
+      activities.clear();
+      activities.putAll(activitiesSnapshot);
+      activityById.clear();
+      activityById.putAll(activityByIdSnapshot);
+    }
+  }
+
   private void failWorkflowTaskWithAReason(
       WorkflowTaskFailedCause failedCause,
       ServerFailure eventAttributesFailure,
@@ -980,14 +1159,33 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
   }
 
   private boolean unhandledCommand(RespondWorkflowTaskCompletedRequest request) {
-    boolean newEvents = false;
-    for (RequestContext ctx2 : workflowTaskStateMachine.getData().bufferedEvents) {
-      if (!ctx2.getEvents().isEmpty()) {
-        newEvents = true;
-        break;
+    if (!hasCompletionCommand(request.getCommandsList())) {
+      return false;
+    }
+    // A buffered TimerFired that this same completion cancels is dropped, not delivered, so it is
+    // not new work the workflow failed to handle. The real server removes it while processing the
+    // CancelTimer, before it reaches the completion command.
+    Set<String> canceledFiredTimerIds = new HashSet<>();
+    for (Command command : request.getCommandsList()) {
+      if (command.getCommandType() == CommandType.COMMAND_TYPE_CANCEL_TIMER) {
+        String timerId = command.getCancelTimerCommandAttributes().getTimerId();
+        if (!timers.containsKey(timerId)) {
+          canceledFiredTimerIds.add(timerId);
+        }
       }
     }
-    return (newEvents && hasCompletionCommand(request.getCommandsList()));
+    for (RequestContext ctx2 : workflowTaskStateMachine.getData().bufferedEvents) {
+      for (HistoryEvent event : ctx2.getEvents()) {
+        boolean droppedFire =
+            event.getEventType() == EVENT_TYPE_TIMER_FIRED
+                && canceledFiredTimerIds.contains(
+                    event.getTimerFiredEventAttributes().getTimerId());
+        if (!droppedFire) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private boolean unhandledMessages(RespondWorkflowTaskCompletedRequest request) {
@@ -1324,9 +1522,20 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
     String timerId = d.getTimerId();
     StateMachine<TimerData> timer = timers.get(timerId);
     if (timer == null) {
-      throw Status.INVALID_ARGUMENT
-          .withDescription("invalid history builder state for action")
-          .asRuntimeException();
+      // The timer fired while this workflow task was running, so its TimerFired is buffered and
+      // the worker has not seen it. Record the cancel; mergeBufferedEvents drops the fire.
+      HistoryEvent bufferedFire = findBufferedTimerFired(timerId);
+      if (bufferedFire == null) {
+        throw Status.INVALID_ARGUMENT
+            .withDescription("invalid history builder state for action")
+            .asRuntimeException();
+      }
+      StateMachines.addTimerCanceledEvent(
+          ctx,
+          timerId,
+          bufferedFire.getTimerFiredEventAttributes().getStartedEventId(),
+          workflowTaskCompletedId);
+      return;
     }
     timer.action(StateMachines.Action.CANCEL, ctx, d, workflowTaskCompletedId);
     timers.remove(timerId);
@@ -1338,6 +1547,13 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
       long workflowTaskCompletedId) {
     long scheduledEventId = a.getScheduledEventId();
     StateMachine<?> activity = activities.get(scheduledEventId);
+    if (activity == null && hasBufferedActivityFinish(scheduledEventId)) {
+      // The activity finished while this workflow task was running. Record the request ahead of
+      // the buffered finish event, which the worker then sees as the outcome.
+      StateMachines.addActivityTaskCancelRequestedEvent(
+          ctx, scheduledEventId, workflowTaskCompletedId);
+      return;
+    }
     if (activity == null) {
       throw Status.FAILED_PRECONDITION
           .withDescription("ACTIVITY_UNKNOWN for scheduledEventId=" + scheduledEventId)
@@ -2413,12 +2629,56 @@ class TestWorkflowMutableStateImpl implements TestWorkflowMutableState {
 
   private boolean mergeBufferedEvents(RequestContext ctx) {
     java.util.List<RequestContext> buffered = workflowTaskStateMachine.getData().bufferedEvents;
-    boolean hadBufferedEvents = !buffered.isEmpty();
+    Set<String> canceledTimerFires = canceledTimerFires(ctx);
+    boolean hadBufferedEvents = false;
     for (RequestContext deferredCtx : buffered) {
+      if (dropCanceledTimerFires(deferredCtx, canceledTimerFires)) {
+        continue;
+      }
       ctx.add(deferredCtx);
+      hadBufferedEvents = true;
     }
     buffered.clear();
     return hadBufferedEvents;
+  }
+
+  /** Keys ({@code timerId/startedEventId}) of the timers {@code ctx} records as canceled. */
+  private static Set<String> canceledTimerFires(RequestContext ctx) {
+    Set<String> keys = new HashSet<>();
+    for (HistoryEvent event : ctx.getEvents()) {
+      if (event.getEventType() == EVENT_TYPE_TIMER_CANCELED) {
+        TimerCanceledEventAttributes canceled = event.getTimerCanceledEventAttributes();
+        keys.add(canceled.getTimerId() + "/" + canceled.getStartedEventId());
+      }
+    }
+    return keys;
+  }
+
+  /**
+   * Removes buffered {@code TimerFired} events for timers this completion canceled, as the real
+   * server's {@code GetAndRemoveTimerFireEvent} does.
+   *
+   * @return true when the buffered context held nothing but such fires and should be skipped, so a
+   *     dropped fire does not schedule another workflow task on its own
+   */
+  private static boolean dropCanceledTimerFires(
+      RequestContext deferredCtx, Set<String> canceledTimerFires) {
+    if (canceledTimerFires.isEmpty()) {
+      return false;
+    }
+    List<HistoryEvent> events = deferredCtx.getEvents();
+    boolean removed =
+        events.removeIf(
+            event ->
+                event.getEventType() == EVENT_TYPE_TIMER_FIRED
+                    && canceledTimerFires.contains(
+                        event.getTimerFiredEventAttributes().getTimerId()
+                            + "/"
+                            + event.getTimerFiredEventAttributes().getStartedEventId()));
+    return removed
+        && events.isEmpty()
+        && deferredCtx.getActivityTasks().isEmpty()
+        && deferredCtx.getNexusTasks().isEmpty();
   }
 
   @Override

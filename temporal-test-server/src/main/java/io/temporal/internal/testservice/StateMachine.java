@@ -169,6 +169,16 @@ final class StateMachine<Data> {
   }
 
   /**
+   * Puts the machine back into {@code snapshot} after a request that moved it was refused before
+   * commit. {@link #action} assigns the new state immediately, but the events and commit callbacks
+   * of that transition live in the discarded {@link RequestContext}, so without this the in-memory
+   * state would describe a transition that never happened.
+   */
+  void rollbackTo(State snapshot) {
+    state = Objects.requireNonNull(snapshot);
+  }
+
+  /**
    * Registers a transition between states.
    *
    * @param from initial state that transition applies to
