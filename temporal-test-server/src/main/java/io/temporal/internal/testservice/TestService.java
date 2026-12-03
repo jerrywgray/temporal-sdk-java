@@ -9,6 +9,8 @@ import java.io.Closeable;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * In memory implementation of the Operator Service. To be used for testing purposes only.
@@ -16,6 +18,8 @@ import java.util.concurrent.ExecutionException;
  * <p>Do not use directly, instead use {@link io.temporal.testing.TestWorkflowEnvironment}.
  */
 final class TestService extends TestServiceGrpc.TestServiceImplBase implements Closeable {
+
+  private static final Logger log = LoggerFactory.getLogger(TestService.class);
 
   private final SelfAdvancingTimer selfAdvancingTimer;
   private final TestWorkflowStore workflowStore;
@@ -113,6 +117,12 @@ final class TestService extends TestServiceGrpc.TestServiceImplBase implements C
    * was more than 1.
    */
   private void unlockTimeSkippingWhileSleep(Duration duration) {
+    if (duration.compareTo(Duration.ofSeconds(1)) >= 0) {
+      log.warn(
+          "unlockTimeSkippingWithSleep duration={} {}",
+          duration,
+          selfAdvancingTimer.describeLocks());
+    }
     CompletableFuture<Void> result = new CompletableFuture<>();
     selfAdvancingTimer.schedule(
         duration,

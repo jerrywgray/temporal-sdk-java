@@ -1290,12 +1290,21 @@ class StateMachines {
                         .failStartChildWorkflow(data.initiatedEvent.getWorkflowId(), failRequest);
                   } catch (Throwable ee) {
                     log.error("Unexpected failure inserting failStart for a child workflow", ee);
+                    // failStart normally unlocks; if it could not run, release explicitly.
+                    ctx.getWorkflowMutableState()
+                        .releaseStartChildTimeSkippingLock(initiatedEventId);
                   }
                 } else {
                   log.error("Unexpected failure starting a child workflow", e);
+                  ctx.getWorkflowMutableState().releaseStartChildTimeSkippingLock(initiatedEventId);
                 }
               } catch (Exception e) {
                 log.error("Unexpected failure starting a child workflow", e);
+                try {
+                  ctx.getWorkflowMutableState().releaseStartChildTimeSkippingLock(initiatedEventId);
+                } catch (Throwable ignored) {
+                  // Best-effort unlock for time-skipping lock accounting.
+                }
               }
             });
   }
@@ -1642,9 +1651,19 @@ class StateMachines {
       ActivityTaskData data,
       RequestCancelActivityTaskCommandAttributes d,
       long workflowTaskCompletedEventId) {
+    addActivityTaskCancelRequestedEvent(ctx, d.getScheduledEventId(), workflowTaskCompletedEventId);
+  }
+
+  /**
+   * Records {@code ActivityTaskCancelRequested}. Also used directly, without an activity state
+   * machine, when a workflow task cancels an activity whose finish event is still buffered behind
+   * it.
+   */
+  static void addActivityTaskCancelRequestedEvent(
+      RequestContext ctx, long scheduledEventId, long workflowTaskCompletedEventId) {
     ActivityTaskCancelRequestedEventAttributes.Builder a =
         ActivityTaskCancelRequestedEventAttributes.newBuilder()
-            .setScheduledEventId(d.getScheduledEventId())
+            .setScheduledEventId(scheduledEventId)
             .setWorkflowTaskCompletedEventId(workflowTaskCompletedEventId);
     HistoryEvent event =
         HistoryEvent.newBuilder()
@@ -2427,11 +2446,20 @@ class StateMachines {
       TimerData data,
       CancelTimerCommandAttributes d,
       long workflowTaskCompletedEventId) {
+    addTimerCanceledEvent(ctx, d.getTimerId(), data.startedEventId, workflowTaskCompletedEventId);
+  }
+
+  /**
+   * Records {@code TimerCanceled}. Also used directly, without a timer state machine, when a
+   * workflow task cancels a timer whose {@code TimerFired} is still buffered behind it.
+   */
+  static void addTimerCanceledEvent(
+      RequestContext ctx, String timerId, long startedEventId, long workflowTaskCompletedEventId) {
     TimerCanceledEventAttributes.Builder a =
         TimerCanceledEventAttributes.newBuilder()
             .setWorkflowTaskCompletedEventId(workflowTaskCompletedEventId)
-            .setTimerId(d.getTimerId())
-            .setStartedEventId(data.startedEventId);
+            .setTimerId(timerId)
+            .setStartedEventId(startedEventId);
     HistoryEvent event =
         HistoryEvent.newBuilder()
             .setEventType(EventType.EVENT_TYPE_TIMER_CANCELED)

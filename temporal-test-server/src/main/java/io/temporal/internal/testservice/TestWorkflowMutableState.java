@@ -57,6 +57,12 @@ interface TestWorkflowMutableState {
   void failStartChildWorkflow(
       String workflowId, StartChildWorkflowExecutionFailedEventAttributes a);
 
+  /**
+   * Releases a {@code processStartChildWorkflow} time-skipping lock when child start fails without
+   * going through {@link #failStartChildWorkflow} / {@link #childWorkflowStarted}.
+   */
+  void releaseStartChildTimeSkippingLock(long initiatedEventId);
+
   void childWorkflowCompleted(String workflowId, ChildWorkflowExecutionCompletedEventAttributes a);
 
   void childWorkflowCanceled(String workflowId, ChildWorkflowExecutionCanceledEventAttributes a);
